@@ -13,6 +13,7 @@ from kpower_forecast.ml import (
     MLBackendType,
     MLForecastType,
 )
+from kpower_forecast.ml import forecast as forecast_module
 from kpower_forecast.ml.dependencies import (
     MissingMLDependencyError,
     ensure_optional_dependencies,
@@ -468,11 +469,22 @@ def test_ml_forecast_preserves_positive_energy_points(tmp_path) -> None:
     assert result["yhat"].tolist() == [0.0, 0.2, 0.3]
 
 
+@pytest.mark.parametrize(
+    ("now", "past_days"),
+    [
+        # The grid starts yesterday: one elapsed day comes with the forecast.
+        (pd.Timestamp("2026-12-24 12:07", tz="UTC"), 1),
+        # In a day's last slot the current slot is tomorrow 00:00, so the grid
+        # starts at today 00:00 UTC, which today's forecast already holds.
+        (pd.Timestamp("2026-12-24 23:50", tz="UTC"), 0),
+    ],
+)
 def test_ml_forecast_defaults_to_current_slot_and_loads_elapsed_weather(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, now: pd.Timestamp, past_days: int
 ) -> None:
+    monkeypatch.setattr(forecast_module, "_utc_now", lambda: now)
     interval_minutes = 15
-    current_start = pd.Timestamp.now(tz="UTC").ceil(f"{interval_minutes}min")
+    current_start = now.ceil(f"{interval_minutes}min")
     model_start = current_start - pd.Timedelta(days=1)
     forecast = KPowerMLForecast(
         model_id="current-consumption",
@@ -525,7 +537,7 @@ def test_ml_forecast_defaults_to_current_slot_and_loads_elapsed_weather(
     result = forecast.predict(days=1)
 
     assert not historical_calls
-    assert forecast_calls and forecast_calls[0][1] >= 1
+    assert forecast_calls == [(2, past_days)]
     assert observed == {"first": model_start, "horizon": 192}
     assert result["ds"].iloc[0] == current_start
     assert result["ds"].iloc[-1] == current_start + pd.Timedelta(hours=23, minutes=45)

@@ -20,6 +20,13 @@ from .types import HvacCancelled, HvacError, HvacTimeout
 FloatArray = NDArray[np.float64]
 _LOG_2PI: float = float(np.log(2 * pi))
 _SQRT_2: float = sqrt(2.0)
+# Levenberg-Marquardt shift for an indefinite information matrix, relative to its
+# largest absolute eigenvalue: enough to keep the step's scale bounded.
+_INDEFINITE_DAMPING: float = 1e-3
+# Each rejected step multiplies the shift by this, up to _DAMPING_ATTEMPTS times; a
+# large shift turns the step into a short gradient-ascent step.
+_DAMPING_GROWTH: float = 100.0
+_DAMPING_ATTEMPTS: int = 6
 
 
 def check_budget(cancel: Event | None, deadline: float | None) -> None:
@@ -271,28 +278,51 @@ def censored_lognormal_aft(
             converged = True
             break
         information = -hess
-        minimum = float(np.linalg.eigvalsh(information)[0])
-        regularization = max(1e-8, -minimum + 1e-6)
-        delta = np.linalg.solve(information + np.eye(len(theta)) * regularization, grad)
-        # Step halving is also the safeguard against an extreme scale excursion.
+        eigenvalues = np.linalg.eigvalsh(information)
+        minimum = float(eigenvalues[0])
+        scale = max(float(np.max(np.abs(eigenvalues))), 1.0)
+        # Censoring makes the likelihood non-concave away from the optimum. Shifting
+        # an indefinite matrix only to a tiny positive eigenvalue gives a huge step
+        # that step halving cannot recover (live heat-pump idle spells, 2026-12).
+        positive_definite = minimum > 1e-8 * scale
+        if positive_definite:
+            regularization = 1e-8
+        else:
+            regularization = -minimum + _INDEFINITE_DAMPING * scale
         accepted = False
-        for half in range(30):
-            candidate = theta + delta * 0.5**half
-            if not -12 < candidate[-1] < 5:
-                continue
-            new_value = _aft_objective(candidate, x, y, c, off, penalty, wt)[0]
-            if np.isfinite(
-                new_value
-            ) and new_value >= value + 1e-4 * 0.5**half * np.dot(grad, delta):
-                theta, accepted = candidate, True
+        newton_step = False
+        for attempt in range(_DAMPING_ATTEMPTS):
+            delta = np.linalg.solve(
+                information + np.eye(len(theta)) * regularization, grad
+            )
+            # Step halving is also the safeguard against an extreme scale excursion.
+            for half in range(30):
+                candidate = theta + delta * 0.5**half
+                if not -12 < candidate[-1] < 5:
+                    continue
+                new_value = _aft_objective(candidate, x, y, c, off, penalty, wt)[0]
+                if np.isfinite(
+                    new_value
+                ) and new_value >= value + 1e-4 * 0.5**half * np.dot(grad, delta):
+                    theta, accepted = candidate, True
+                    break
+            if accepted:
+                newton_step = positive_definite and attempt == 0
                 break
+            regularization = max(
+                regularization * _DAMPING_GROWTH, _INDEFINITE_DAMPING * scale
+            )
         if not accepted:
             break
         # At the optimum, floating-point noise can keep the score just above
         # the gradient tolerance; a negligible objective change is convergence.
-        if abs(new_value - value) <= 1e-12 * (1 + abs(value)) and np.max(
-            np.abs(grad)
-        ) <= 1e-3 * (1 + len(t)):
+        # Only after an undamped Newton step: a heavily damped step is short by
+        # construction, so its small change says nothing about the optimum.
+        if (
+            newton_step
+            and abs(new_value - value) <= 1e-12 * (1 + abs(value))
+            and np.max(np.abs(grad)) <= 1e-3 * (1 + len(t))
+        ):
             converged = True
             break
     value = _aft_objective(theta, x, y, c, off, penalty, wt)[0]

@@ -95,6 +95,11 @@ RECENT_BIAS_MAX_RATIO: float = 1.25
 logger = logging.getLogger(__name__)
 
 
+def _utc_now() -> pd.Timestamp:
+    """The current time in UTC: the one clock read, so tests can pin it."""
+    return pd.Timestamp.now(tz="UTC")
+
+
 def bridge_short_target_gaps(
     history: pd.DataFrame, max_intervals: int
 ) -> tuple[pd.DataFrame, pd.Series]:
@@ -424,7 +429,7 @@ class KPowerMLForecast:
         interval_minutes = self.config.interval_minutes
         interval = pd.Timedelta(minutes=interval_minutes)
         model_start = self._training_end + interval
-        current_start = pd.Timestamp.now(tz="UTC").ceil(f"{interval_minutes}min")
+        current_start = _utc_now().ceil(f"{interval_minutes}min")
         requested_start = (
             max(model_start, current_start)
             if origin is None
@@ -836,7 +841,7 @@ class KPowerMLForecast:
         interval_minutes = self.config.interval_minutes
         interval = pd.Timedelta(minutes=interval_minutes)
         end = start + (horizon - 1) * interval
-        current_day_start = pd.Timestamp.now(tz="UTC").floor("D")
+        current_day_start = _utc_now().floor("D")
         past_days = min(
             self.weather_client.config.recent_forecast_past_days,
             max(ceil((current_day_start - start) / pd.Timedelta(days=1)), 0),
@@ -1738,9 +1743,7 @@ class KPowerMLForecast:
             self._check_manifest_compatible(manifest)
         except ValueError:
             return True
-        age = pd.Timestamp.now(tz="UTC") - pd.to_datetime(
-            manifest.training_end, utc=True
-        )
+        age = _utc_now() - pd.to_datetime(manifest.training_end, utc=True)
         return bool(age > ARCHIVE_FALLBACK_MODEL_AGE)
 
     def _prepare_training_data(

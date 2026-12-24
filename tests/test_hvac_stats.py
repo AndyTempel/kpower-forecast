@@ -52,6 +52,54 @@ def test_aft_offset_ridge_and_nonconvergence_are_explicit(censored_process):
     assert not censored_lognormal_aft(x, duration, censored, max_iter=1).converged
 
 
+@pytest.fixture
+def clustered_recent_censoring():
+    """Idle spells shaped like a live site's: recent ones cut at 24-25 minutes.
+
+    Recency weights, a sparse sun column and ridge penalties as in the cycle fit.
+    The likelihood is not concave at the least-squares start, which once gave a
+    giant Newton step and a reported non-convergence.
+    """
+    rng = np.random.default_rng(97)
+    n = 560
+    age_days = rng.uniform(0, 28, n)
+    weights = 0.5 ** (age_days / 3.0)
+    outdoor = rng.uniform(-10, 12, n)
+    sun = np.where(rng.random(n) < 0.37, rng.uniform(0, 0.35, n), 0.0)
+    mode = (rng.random(n) < 0.045).astype(float)
+    prev_run = np.log(rng.uniform(7, 150, n))
+    x = np.column_stack([np.ones(n), outdoor, sun, mode, prev_run])
+    duration = np.exp(
+        3.1
+        + 0.02 * outdoor
+        - 0.05 * (prev_run - prev_run.mean())
+        + 0.3 * rng.normal(size=n)
+    )
+    cut = np.where(
+        (age_days < 4) & (rng.random(n) < 0.85), rng.uniform(24, 25.5, n), np.inf
+    )
+    cut = np.where(rng.random(n) < 0.06, rng.uniform(1, 2.5, n), cut)
+    censored = duration > cut
+    observed = np.maximum(np.minimum(duration, cut), 1.0)
+    return x, observed, censored, weights / weights.mean()
+
+
+def test_aft_converges_where_the_start_has_negative_curvature(
+    clustered_recent_censoring,
+):
+    x, duration, censored, weights = clustered_recent_censoring
+    result = censored_lognormal_aft(
+        x,
+        duration,
+        censored,
+        ridge=[0.0, 0.0, 0.5, 2.0, 0.5],
+        weights=weights,
+    )
+    assert result.converged
+    assert result.coefficients[1] == pytest.approx(0.02, abs=0.01)
+    assert result.sigma == pytest.approx(0.3, rel=0.15)
+
+
 def test_normal_probabilities_and_extreme_survival_match_independent_reference():
     z = np.linspace(-10, 10, 1001)
     np.testing.assert_allclose(normal_sf(-z), norm.cdf(z), atol=7.5e-8, rtol=0)

@@ -6,7 +6,7 @@ if TYPE_CHECKING:
     from .core import KPowerForecast
 
 __all__ = ["KPowerForecast"]
-__version__ = "2026.11.4"
+__version__ = "2026.12.1"
 
 
 def __getattr__(name: str) -> object:

@@ -28,7 +28,7 @@ from pydantic import (
 )
 
 HVAC_CONTRACT_VERSION: int = 1
-HVAC_ESTIMATOR_VERSION: str = "2"
+HVAC_ESTIMATOR_VERSION: str = "3"
 FloatArray = NDArray[np.float64]
 Diagnostic = Mapping[str, JsonValue]
 
