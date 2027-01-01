@@ -121,3 +121,32 @@ def test_package_weather_adapter_keeps_one_real_transition(tmp_path: object) -> 
     assert diagnostics.transition_count == 1
     assert diagnostics.unreliable_reason == "insufficient_history"
     assert weather.fetch_historical.call_args.kwargs["strict"] is True
+
+
+def test_batch_outdoor_means_validate_the_frame_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Training joins tens of thousands of spans; parsing per span took minutes."""
+    from kpower_forecast.thermal import weather
+
+    start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    frame = pd.DataFrame(
+        {
+            "ds": [start + timedelta(hours=hour) for hour in range(5)],
+            "temperature_2m": [0.0, 2.0, 4.0, 6.0, 8.0],
+        }
+    )
+    spans = [
+        (start + timedelta(minutes=10 * i), start + timedelta(minutes=10 * i + 50))
+        for i in range(12)
+    ]
+    single = [
+        weather.mean_outdoor_temperature(frame, start_at=a, end_at=b) for a, b in spans
+    ]
+    calls: list[int] = []
+    real = weather._weather_series
+    monkeypatch.setattr(
+        weather, "_weather_series", lambda item: (calls.append(1), real(item))[1]
+    )
+    assert weather.mean_outdoor_temperatures(frame, spans) == pytest.approx(single)
+    assert len(calls) == 1

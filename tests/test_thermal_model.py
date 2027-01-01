@@ -458,6 +458,71 @@ def test_better_holdout_estimator_is_published(
     assert d.time_constant_hours == pytest.approx(22, rel=0.3)
 
 
+def _drifting_transitions(*, late_offset_c: float) -> list[ThermalTrainingTransition]:
+    """Sixty days of one building whose equilibrium steps by day 42."""
+    rng = np.random.default_rng(5)
+    instant = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    indoor, rows = 20.0, []
+    for index in range(60 * 24):
+        outside = 4.0 + 5 * np.sin(index / 24 * 2 * np.pi) + 3 * np.sin(index / 90)
+        power = 1800.0 if index % 9 < 5 else 0.0
+        offset = 11.0 + (late_offset_c if index >= 42 * 24 else 0.0)
+        decay = np.exp(-1 / 40)
+        following = (
+            decay * indoor
+            + (1 - decay) * (outside + 5.0 * power / 1000 + offset)
+            + rng.normal(0, 0.01)
+        )
+        end = instant + timedelta(hours=1)
+        rows.append(
+            ThermalTrainingTransition(
+                start_at=instant,
+                end_at=end,
+                indoor_start_c=indoor,
+                indoor_end_c=following,
+                outdoor_mean_c=outside,
+                hvac_electric_mean_w=power,
+                hvac_coverage_ratio=1.0,
+            )
+        )
+        instant, indoor = end, following
+    return rows
+
+
+def test_published_fit_follows_the_newest_history(tmp_path: object) -> None:
+    """The holdout judges the fit but must not be missing from what is published."""
+    model = _model(tmp_path)
+    d = model.train(_drifting_transitions(late_offset_c=1.5))
+    assert d.fitted
+    assert d.holdout_start_at == datetime(2026, 2, 18, tzinfo=timezone.utc)
+    # The last 18 of 60 days hold 60 % of the weight at a 15-day half-life:
+    # 11 + 0.6 * 1.5. Without the holdout it would be about 11.4.
+    assert d.equilibrium_offset_c == pytest.approx(11.9, abs=0.25)
+    # The bias is the validated fit's own, measured without that knowledge.
+    assert d.holdout_horizon_metrics["12h"]["bias_c"] < -0.1
+
+
+def test_full_history_refit_cannot_hide_weak_identification(
+    tmp_path: object, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A refit that fails, or runs into a bound, is never labelled accepted."""
+    rows = _synthetic_transitions()
+    for refit, flag in (
+        (None, "refit_failed"),
+        (((240.0, 4.0, 14.0), ("tau_boundary",)), "tau_boundary"),
+    ):
+        model = _model(tmp_path)
+        monkeypatch.setattr(model, "_refit", lambda *_, value=refit: value)
+        d = model.train(rows)
+        assert d.quality == "low_identifiability"
+        assert flag in d.identifiability_flags
+
+
+def test_recency_half_life_must_be_positive() -> None:
+    with pytest.raises(ValueError):
+        ThermalModelConfig(recency_half_life_days=0)
+
+
 def test_skill_horizons_must_be_distinct() -> None:
     """A repeated horizon cannot satisfy the two-horizon acceptance gate."""
     with pytest.raises(ValueError, match="distinct"):

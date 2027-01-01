@@ -191,8 +191,10 @@ def confidence_weights(
 class _DiagnosticModel(KPowerThermalForecast):
     """Capture the raw optimum while retaining the runtime's acceptance gates."""
 
-    # The matrix characterises one-step transition identification.
+    # The matrix characterises one-step transition identification on a fixed
+    # training part, under its own explicit weighting.
     fit_method = "transition"
+    refits_on_full_history = False
 
     def __init__(
         self,
@@ -219,7 +221,10 @@ class _DiagnosticModel(KPowerThermalForecast):
         outdoors: np.ndarray,
         power_kw: np.ndarray,
         hours: np.ndarray,
+        *,
+        weights: np.ndarray | None = None,
     ) -> tuple[float, float, float] | None:
+        del weights  # Runtime recency; the matrix declares its own weights.
         self.candidate = fit_candidate(
             starts,
             ends,

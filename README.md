@@ -250,6 +250,13 @@ replays the holdout better at the skill horizons, it is published instead and
 `fit_method` reads `transition`; on the reference site this was the case for one
 closed-loop TRV zone.
 
+The most recent fifth of the history is the holdout that judges the estimator. The
+published coefficients come from the same estimator refitted on all rows, and evidence
+loses half its weight every `recency_half_life_days` (15): the effective gain and
+offset contain heat-pump efficiency, sun and habits, which drift with the season.
+Holdout metrics describe the fit that did not see the holdout. A refit that fails or
+reaches a bound is published as `low_identifiability`.
+
 **Quality.** Acceptance needs the accepted-history gates (72 h, 40
 transitions, excitation) and a holdout MAE at +3/+6/+12 h at least 5 % below
 persistence on two horizons. Sensors quantised to 0.1-0.2 °C make one-step
