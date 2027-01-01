@@ -6,6 +6,7 @@ observations remain exactly the sparse source observations supplied by EMS.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
 from typing import cast
 
@@ -55,13 +56,51 @@ def mean_outdoor_temperature(
     Raises:
         ValueError: For missing coverage, large weather gaps, or invalid time.
     """
+    return mean_outdoor_temperatures(
+        frame, [(start_at, end_at)], max_sample_gap=max_sample_gap
+    )[0]
+
+
+def mean_outdoor_temperatures(
+    frame: pd.DataFrame,
+    spans: Sequence[tuple[datetime, datetime]],
+    *,
+    max_sample_gap: timedelta = timedelta(hours=1),
+) -> list[float]:
+    """Integrate many spans over one weather frame, validating it only once.
+
+    Args:
+        frame: Ordered UTC weather samples with ``ds`` and ``temperature_2m``.
+        spans: Start and end of each real indoor transition.
+        max_sample_gap: Largest acceptable weather sampling interval.
+
+    Returns:
+        Elapsed-time-weighted outdoor temperature in Celsius for every span.
+
+    Raises:
+        ValueError: For missing coverage, large weather gaps, or invalid time.
+    """
+    times, values = _weather_series(frame)
+    return [
+        _mean_over_span(times, values, start_at, end_at, max_sample_gap)
+        for start_at, end_at in spans
+    ]
+
+
+def _mean_over_span(
+    times: np.ndarray,
+    values: np.ndarray,
+    start_at: datetime,
+    end_at: datetime,
+    max_sample_gap: timedelta,
+) -> float:
+    """Integrate one span over validated weather samples."""
     if start_at.tzinfo is None or end_at.tzinfo is None:
         raise ValueError("thermal transition timestamps must be timezone-aware")
     start = start_at.astimezone(timezone.utc).timestamp()
     end = end_at.astimezone(timezone.utc).timestamp()
     if end <= start:
         raise ValueError("thermal transition must have positive elapsed time")
-    times, values = _weather_series(frame)
     if start < times[0] or end > times[-1]:
         raise ValueError("historical weather does not cover thermal transition")
     # Include the bracketing sample only when an endpoint falls between
@@ -70,8 +109,11 @@ def mean_outdoor_temperature(
     right = min(int(np.searchsorted(times, end, side="left")), len(times) - 1)
     if np.any(np.diff(times[left : right + 1]) > max_sample_gap.total_seconds()):
         raise ValueError("historical weather has a material gap")
-    interior = times[(times > start) & (times < end)]
-    knots = np.concatenate(([start], interior, [end]))
+    inside = slice(
+        int(np.searchsorted(times, start, side="right")),
+        int(np.searchsorted(times, end, side="left")),
+    )
+    knots = np.concatenate(([start], times[inside], [end]))
     interpolated = np.interp(knots, times, values)
     return float(np.trapezoid(interpolated, knots) / (end - start))
 

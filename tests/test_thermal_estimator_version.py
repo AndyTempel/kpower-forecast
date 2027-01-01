@@ -25,6 +25,6 @@ def test_thermal_sources_match_the_estimator_version() -> None:
     # set THERMAL_ESTIMATOR_VERSION to the new release version; either way,
     # update the digest below.
     assert (THERMAL_ESTIMATOR_VERSION, _digest()) == (
-        "2026.10.1",
-        "f09b115ac32ee6bbd1ce7e624a846119b9fab676ab84b8682e5747430b97ddf5",
+        "2027.1.0",
+        "5ca60d254a5b56ae5f27ec93643308afe28539fa77e928146d9aecdf71c0b1f0",
     )

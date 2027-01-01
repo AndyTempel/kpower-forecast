@@ -27,12 +27,13 @@ from .fitting import (
     build_windows,
     fit_candidate,
     fit_output_error,
+    recency_weights,
 )
 from .weather import (
     exact_future_outdoor_grid,
     fetch_future_weather,
     fetch_historical_weather,
-    mean_outdoor_temperature,
+    mean_outdoor_temperatures,
 )
 
 # 2: multi-step output-error fit, quality labels and regularised fits.
@@ -41,7 +42,7 @@ THERMAL_CONTRACT_VERSION = 2
 # Callers judge prediction evidence per estimator, so a release that changes
 # only other models keeps it; bump this to the new release version whenever
 # thermal fitting, prediction or their weather handling changes.
-THERMAL_ESTIMATOR_VERSION = "2026.10.1"
+THERMAL_ESTIMATOR_VERSION = "2027.1.0"
 
 ThermalFitQuality = Literal["accepted", "low_identifiability"]
 
@@ -109,6 +110,9 @@ class ThermalModelConfig(BaseModel):
     min_regularised_span_hours: float = Field(default=24.0, gt=0)
     min_regularised_transitions: int = Field(default=12, ge=3)
     low_identifiability_interval_scale: float = Field(default=1.5, ge=1)
+    # Effective gain and offset hold heat-pump efficiency, sun and habits, all
+    # of which drift with the season, so older evidence counts for less.
+    recency_half_life_days: float = Field(default=15.0, gt=0, allow_inf_nan=False)
 
     @model_validator(mode="after")
     def validate_ordering(self) -> ThermalModelConfig:
@@ -324,14 +328,12 @@ class KPowerThermalForecast:
             start_at=eligible[0].start_at,
             end_at=max(item.end_at for item in eligible),
         )
+        outdoor = mean_outdoor_temperatures(
+            weather, [(item.start_at, item.end_at) for item in eligible]
+        )
         return [
-            ThermalTrainingTransition(
-                **item.model_dump(),
-                outdoor_mean_c=mean_outdoor_temperature(
-                    weather, start_at=item.start_at, end_at=item.end_at
-                ),
-            )
-            for item in eligible
+            ThermalTrainingTransition(**item.model_dump(), outdoor_mean_c=mean_c)
+            for item, mean_c in zip(eligible, outdoor, strict=True)
         ]
 
     def _count_pre_rejections(
@@ -461,6 +463,11 @@ class KPowerThermalForecast:
         short of the accepted-history gates is still published as
         ``low_identifiability`` when it is not worse than persistence.
 
+        The holdout judges a fit that never saw it. The published coefficients
+        then come from the same estimator on all rows: the holdout is the most
+        recent fifth of the history, and a fit without it describes the
+        building weeks ago, in another season.
+
         Args:
             transitions: Sparse actual state transitions with outdoor and
                 coverage-gated electric exposure supplied by the data adapter.
@@ -557,6 +564,7 @@ class KPowerThermalForecast:
             min_tau=self.config.min_time_constant_hours,
             max_tau=self.config.max_time_constant_hours,
             grid_points=self.config.fit_grid_points,
+            weights=self._transition_weights(good[:train_end]),
         )
         if transition_fit is not None:
             d.transition_fit = {
@@ -602,8 +610,16 @@ class KPowerThermalForecast:
         d.window_count = windows
         d.window_reading_count = readings
         d.bridged_hours = bridged
+        published = parameters
+        if has_holdout and self.refits_on_full_history:
+            refit = self._refit(good, d.fit_method)
+            if refit is None:
+                flags = (*flags, "refit_failed")
+            else:
+                published, refit_flags = refit
+                flags = tuple(dict.fromkeys((*flags, *refit_flags)))
         d.identifiability_flags = list(flags)
-        tau, gain, offset = parameters
+        tau, gain, offset = published
         d.time_constant_hours = tau
         d.effective_gain_c_per_kw = gain
         d.equilibrium_offset_c = offset
@@ -673,7 +689,7 @@ class KPowerThermalForecast:
             d.unreliable_reason = gate_reason or (
                 "low_identifiability" if flags else "validation_failed"
             )
-        self._parameters = parameters
+        self._parameters = published
         d.fitted = True
         self.diagnostics = d
         return d
@@ -691,19 +707,52 @@ class KPowerThermalForecast:
     # The offline transition-fit diagnostics override this to compare the
     # previous one-step identification under the same acceptance pipeline.
     fit_method: Literal["output_error", "transition"] = "output_error"
+    # Offline diagnostics that study one fixed training part turn this off.
+    refits_on_full_history = True
+
+    def _transition_weights(self, rows: list[ThermalTrainingTransition]) -> np.ndarray:
+        """Discount one-step rows by age, as the windows are."""
+        reference = _utc(rows[-1].end_at)
+        return recency_weights(
+            np.array(
+                [
+                    (_utc(item.start_at) - reference).total_seconds() / 3600
+                    for item in rows
+                ]
+            ),
+            0.0,
+            half_life_hours=self.config.recency_half_life_days * 24,
+        )
+
+    def _refit(
+        self, rows: list[ThermalTrainingTransition], method: str
+    ) -> tuple[tuple[float, float, float], tuple[str, ...]] | None:
+        """Repeat the validated estimator on every row, holdout included."""
+        if method == "transition":
+            parameters = self._transition_parameters(rows)
+            return None if parameters is None else (parameters, ())
+        primary = self._primary_fit(rows)
+        return None if primary is None else primary[:2]
+
+    def _transition_parameters(
+        self, rows: list[ThermalTrainingTransition]
+    ) -> tuple[float, float, float] | None:
+        """Identify one-step coefficients inside the physical gates."""
+        return self._fit(
+            np.array([item.indoor_start_c for item in rows]),
+            np.array([item.indoor_end_c for item in rows]),
+            np.array([item.outdoor_mean_c for item in rows]),
+            np.array([item.hvac_electric_mean_w / 1000 for item in rows]),
+            np.array([item.elapsed_hours for item in rows]),
+            weights=self._transition_weights(rows),
+        )
 
     def _primary_fit(
         self, rows: list[ThermalTrainingTransition]
     ) -> tuple[tuple[float, float, float], tuple[str, ...], int, int, float] | None:
         """Return parameters, flags and window statistics for the primary fit."""
         if self.fit_method == "transition":
-            parameters = self._fit(
-                np.array([item.indoor_start_c for item in rows]),
-                np.array([item.indoor_end_c for item in rows]),
-                np.array([item.outdoor_mean_c for item in rows]),
-                np.array([item.hvac_electric_mean_w / 1000 for item in rows]),
-                np.array([item.elapsed_hours for item in rows]),
-            )
+            parameters = self._transition_parameters(rows)
             return None if parameters is None else (parameters, (), 0, 0, 0.0)
         windows = build_windows(
             self._chains(rows),
@@ -725,6 +774,7 @@ class KPowerThermalForecast:
             ),
             offset_bound=self.config.max_equilibrium_offset_c,
             min_profile_relative_range=self.config.min_profile_relative_range,
+            weights=windows.recency_weights(self.config.recency_half_life_days * 24),
         )
         if fit is None:
             return None
@@ -841,6 +891,8 @@ class KPowerThermalForecast:
         outdoors: np.ndarray,
         power_kw: np.ndarray,
         hours: np.ndarray,
+        *,
+        weights: np.ndarray | None = None,
     ) -> tuple[float, float, float] | None:
         """Search bounded time constants; solve remaining coefficients by LS."""
         candidate = fit_candidate(
@@ -852,6 +904,7 @@ class KPowerThermalForecast:
             min_tau=self.config.min_time_constant_hours,
             max_tau=self.config.max_time_constant_hours,
             grid_points=self.config.fit_grid_points,
+            weights=weights,
         )
         return self._accepted_parameters(candidate)
 

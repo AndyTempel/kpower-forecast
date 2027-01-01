@@ -123,6 +123,9 @@ class SimulationWindows:
     observed_c: np.ndarray
     reading_ids: np.ndarray
     bridged_hours: float
+    # Start of each window and end of the last chain, on the caller's clock.
+    start_hours: np.ndarray
+    end_hours: float
 
     @property
     def window_count(self) -> int:
@@ -133,6 +136,23 @@ class SimulationWindows:
     def reading_count(self) -> int:
         """Return distinct real readings scored, ignoring window overlap."""
         return int(np.unique(self.reading_ids).size)
+
+    def recency_weights(self, half_life_hours: float) -> np.ndarray:
+        """Return one weight per scored reading, halving with the window's age."""
+        per_window = recency_weights(
+            self.start_hours, self.end_hours, half_life_hours=half_life_hours
+        )
+        return cast(np.ndarray, per_window[self.window_ids])
+
+
+def recency_weights(
+    at_hours: np.ndarray, reference_hours: float, *, half_life_hours: float
+) -> np.ndarray:
+    """Weight evidence by age: 1 at the reference, one half per half-life."""
+    if not (math.isfinite(half_life_hours) and half_life_hours > 0):
+        raise ValueError("recency half-life must be finite and positive")
+    age = np.maximum(reference_hours - at_hours, 0.0)
+    return cast(np.ndarray, np.exp2(-age / half_life_hours))
 
 
 @dataclass(frozen=True)
@@ -211,6 +231,7 @@ def build_windows(
 ) -> SimulationWindows:
     """Cut overlapping 6-24 h style windows that start at real readings."""
     window_ids: list[int] = []
+    window_starts: list[float] = []
     initial: list[float] = []
     hours: list[float] = []
     outdoor: list[float] = []
@@ -238,6 +259,7 @@ def build_windows(
                 continue
             window = len(initial)
             initial.append(segment.start_c)
+            window_starts.append(segment.start_hours)
             for offset, item in enumerate(selected):
                 window_ids.append(window)
                 hours.append(item.hours)
@@ -257,6 +279,11 @@ def build_windows(
         observed_c=np.array(observed, dtype=float),
         reading_ids=np.array(reading_ids, dtype=int),
         bridged_hours=bridged_total,
+        start_hours=np.array(window_starts, dtype=float),
+        end_hours=max(
+            (chain[-1].start_hours + chain[-1].hours for chain in chains if chain),
+            default=0.0,
+        ),
     )
 
 
@@ -321,10 +348,16 @@ def _bounded_least_squares(
     per_kw: np.ndarray,
     per_offset: np.ndarray,
     *,
+    weights: np.ndarray | None = None,
     gain_bounds: tuple[float, float],
     offset_bound: float,
 ) -> tuple[float, float, float, tuple[str, ...]] | None:
     """Solve two coefficients by LS, falling back to the best box edge."""
+    if weights is not None:
+        # Scaled to mean one, so the mean squared residual below is the
+        # weighted mean.
+        root = np.sqrt(weights / np.mean(weights))
+        target, per_kw, per_offset = target * root, per_kw * root, per_offset * root
     design = np.column_stack((per_kw, per_offset))
     if np.linalg.matrix_rank(design) == 2:
         gain, offset = np.linalg.lstsq(design, target, rcond=None)[0]
@@ -372,6 +405,7 @@ def fit_output_error(
     gain_bounds: tuple[float, float],
     offset_bound: float,
     min_profile_relative_range: float,
+    weights: np.ndarray | None = None,
 ) -> OutputErrorFit | None:
     """Fit tau by a regularised grid search on simulated multi-step error.
 
@@ -379,11 +413,20 @@ def fit_output_error(
     with unknown variance over distinct real readings, plus a weak log-normal
     prior on tau. Gain and offset are bounded least squares on the simulated
     response; hitting a bound or the tau grid edge is reported as a flag
-    instead of rejecting the fit.
+    instead of rejecting the fit. Optional per-reading weights discount
+    readings in both the squared error and the evidence set against the prior.
     """
     if windows.window_count == 0:
         return None
-    readings = max(windows.reading_count, 1)
+    if weights is not None and (
+        weights.shape != windows.observed_c.shape
+        or not np.all(np.isfinite(weights))
+        or np.any(weights <= 0)
+    ):
+        raise ValueError("fit weights must be finite, positive and aligned")
+    readings = max(windows.reading_count, 1) * (
+        1.0 if weights is None else float(np.mean(weights))
+    )
     best: tuple[float, float, float, float, float, tuple[str, ...]] | None = None
     losses: list[float] = []
     for tau in np.geomspace(min_tau, max_tau, grid_points):
@@ -392,6 +435,7 @@ def fit_output_error(
             windows.observed_c - free,
             per_kw,
             per_offset,
+            weights=weights,
             gain_bounds=gain_bounds,
             offset_bound=offset_bound,
         )
